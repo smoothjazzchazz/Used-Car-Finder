@@ -1,8 +1,6 @@
 from playwright.sync_api import sync_playwright
-from bs4 import BeautifulSoup
 import re
 import time
-
 
 BASE_URL = "https://carsandbids.com"
 
@@ -10,128 +8,168 @@ BASE_URL = "https://carsandbids.com"
 # -----------------------------
 # HELPERS
 # -----------------------------
-def extract_year_make_model(text):
-    """
-    Very simple heuristic parser.
-    You will improve this later in normalization layer.
-    """
-    year_match = re.search(r"(19\d{2}|20\d{2})", text)
-    year = int(year_match.group()) if year_match else None
+def extract_year_from_url(url: str):
+    match = re.search(r"/(19\d{2}|20\d{2})-", url)
+    return int(match.group(1)) if match else None
 
-    return year
+
+def parse_quick_facts(page):
+    """
+    Extract structured key/value vehicle metadata from:
+    .cnb-details-quick-facts
+    """
+
+    facts = {}
+
+
+    try:
+        page.wait_for_selector(".cnb-details-quick-facts", timeout=10000)
+    except:
+        return facts
+
+    container = page.query_selector(".cnb-details-quick-facts")
+    if not container:
+        return facts
+
+    dts = container.query_selector_all("dt")
+    dds = container.query_selector_all("dd")
+
+    for dt, dd in zip(dts, dds):
+        key = dt.inner_text().strip().lower()
+        value = dd.inner_text().strip()
+        facts[key] = value
+
+    return facts
+
+
+
+def extract_sold_price(page):
+    """
+
+    Reliable sold price extraction from page text
+    """
+
+    text = page.inner_text("body")
+
+    patterns = [
+        r"Sold for \$([\d,]+)",
+        r"Sale Price:\s*\$([\d,]+)",
+        r"Winning Bid:\s*\$([\d,]+)"
+
+    ]
+
+
+    for pattern in patterns:
+        match = re.search(pattern, text)
+        if match:
+            return int(match.group(1).replace(",", ""))
+
+    return None
 
 
 # -----------------------------
-# GET LISTING LINKS
+
+# GET LISTING LINKS (HOME PAGE)
 # -----------------------------
-def get_listing_links(limit=20):
-    links = []
+def get_listing_links(page, limit=20):
+    links = set()
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        page = browser.new_page()
+    page.goto(BASE_URL, timeout=60000)
+    page.wait_for_timeout(5000)
 
-        page.goto(f"{BASE_URL}", timeout=60000)
+    # force lazy load
+    page.mouse.wheel(0, 4000)
+    page.wait_for_timeout(2000)
+
+    anchors = page.query_selector_all("a")
+
+    for a in anchors:
+        href = a.get_attribute("href")
+
+        if href and "/auctions/" in href:
+            full_url = BASE_URL + href if href.startswith("/") else href
+            links.add(full_url)
+
+        if len(links) >= limit:
+            break
 
 
-        # Give time for JS to render
-        page.wait_for_timeout(5000)
-
-
-        # Scroll to force lazy loading
-        page.mouse.wheel(0, 3000)
-        page.wait_for_timeout(2000)
-
-        # Grab ALL links and filter manually
-        anchors = page.query_selector_all("a")
-
-        for a in anchors:
-            href = a.get_attribute("href")
-
-            if href and "/auctions/" in href:
-                full_url = BASE_URL + href if href.startswith("/") else href
-
-                if full_url not in links:
-                    links.append(full_url)
-
-            if len(links) >= limit:
-                break
-
-        browser.close()
-
-    return links
-
+    return list(links)
 
 
 # -----------------------------
 # SCRAPE SINGLE LISTING
 # -----------------------------
-def scrape_listing(url):
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        page = browser.new_page()
 
-        page.goto(url, timeout=60000)
+def scrape_listing(page, url: str):
+    page.goto(url, timeout=60000)
+    page.wait_for_timeout(2000)
 
-        page.wait_for_timeout(3000)
+    facts = parse_quick_facts(page)
+    sold_price = extract_sold_price(page)
 
-        html = page.content()
-        soup = BeautifulSoup(html, "lxml")
 
-        title = soup.title.text if soup.title else ""
+    data = {
 
-        # Sold price extraction (heuristic)
-        text = soup.get_text(" ", strip=True)
+        "url": url,
+        "title": page.title(),
+        "year": extract_year_from_url(url),
 
-        sold_price = None
-        price_match = re.search(r"Sold for \$([\d,]+)", text)
-        if price_match:
-            sold_price = int(price_match.group(1).replace(",", ""))
+        # structured fields
+        "make": facts.get("make"),
+        "model": facts.get("model"),
+        "mileage": facts.get("mileage"),
+        "engine": facts.get("engine"),
+        "drivetrain": facts.get("drivetrain"),
+        "transmission": facts.get("transmission"),
+        "location": facts.get("location"),
+        "seller_type": facts.get("seller type"),
 
-        # fallback: "winning bid"
-        if not sold_price:
-            bid_match = re.search(r"\$([\d,]+)", text)
-            if bid_match:
-                sold_price = int(bid_match.group(1).replace(",", ""))
+        "sold_price": sold_price,
+        "source": "carsandbids"
+    }
 
-        year = extract_year_make_model(title)
-
-        data = {
-
-            "url": url,
-            "title": title,
-            "year": year,
-            "sold_price": sold_price,
-            "source": "carsandbids"
-        }
-
-        browser.close()
-        return data
+    return data
 
 
 # -----------------------------
-# MAIN SCRAPER ENTRY
 
+# MAIN ENTRY
 # -----------------------------
 def scrape_cars_bids(limit=10):
     print(f"Scraping Cars & Bids (limit={limit})...")
 
-    links = get_listing_links(limit=limit)
-
     results = []
 
-    for i, url in enumerate(links):
-        print(f"[{i+1}/{len(links)}] {url}")
 
-        try:
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page()
 
-            data = scrape_listing(url)
-            if data["sold_price"]:
-                results.append(data)
+        links = get_listing_links(page, limit=limit)
 
-        except Exception as e:
-            print(f"Failed: {url} -> {e}")
+        print(f"Found {len(links)} listings")
 
-        time.sleep(1.5)  # IMPORTANT: rate limiting
+
+        for i, url in enumerate(links):
+
+            print(f"[{i+1}/{len(links)}] {url}")
+
+
+            try:
+                data = scrape_listing(page, url)
+
+
+                # keep only sold listings
+                if data["sold_price"]:
+                    results.append(data)
+
+            except Exception as e:
+                print(f"Failed: {url} -> {e}")
+
+
+            time.sleep(1.2)  # rate limiting
+
+        browser.close()
 
     return results
