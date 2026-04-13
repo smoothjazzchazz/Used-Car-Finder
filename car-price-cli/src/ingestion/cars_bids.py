@@ -31,19 +31,20 @@ def get_listing_links(limit=20):
         browser = p.chromium.launch(headless=True)
         page = browser.new_page()
 
-
         page.goto(f"{BASE_URL}/auctions/", timeout=60000)
-        page.wait_for_timeout(3000)
 
-        html = page.content()
-        soup = BeautifulSoup(html, "lxml")
 
-        # Cars & Bids uses clickable auction cards
-        cards = soup.select("a[href*='/auctions/']")
+        # 🔥 WAIT FOR LISTINGS TO LOAD
+        page.wait_for_selector("a.auction-title", timeout=10000)
 
-        for c in cards:
-            href = c.get("href")
-            if href and "/auctions/" in href:
+        # Get all listing elements
+        elements = page.query_selector_all("a.auction-title")
+
+        for el in elements:
+            href = el.get_attribute("href")
+
+            if href:
+
                 full_url = BASE_URL + href if href.startswith("/") else href
                 if full_url not in links:
                     links.append(full_url)
@@ -52,8 +53,9 @@ def get_listing_links(limit=20):
                 break
 
         browser.close()
-
+    print("Links found:", links)
     return links
+
 
 
 # -----------------------------
