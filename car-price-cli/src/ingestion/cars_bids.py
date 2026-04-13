@@ -1,175 +1,279 @@
-from playwright.sync_api import sync_playwright
+"""
+Cars & Bids past auctions scraper — single Playwright session, list-page DOM only.
+"""
+
+from __future__ import annotations
+
+import logging
 import re
-import time
+from typing import Any
+from urllib.parse import quote_plus
+
+from bs4 import BeautifulSoup
+from playwright.sync_api import Page, sync_playwright
+
+logger = logging.getLogger(__name__)
 
 BASE_URL = "https://carsandbids.com"
+PAST_AUCTIONS_PATH = "/past-auctions/"
+LIST_SELECTOR = "ul.auctions-list.past-auctions"
+ITEM_SELECTOR = "ul.auctions-list.past-auctions li.auction-item"
+
+YEAR_RE = re.compile(r"(19\d{2}|20\d{2})")
+
+# Realistic desktop Chrome UA (Cloudflare and similar WAFs often flag default Playwright UA)
+_DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+_NAVIGATOR_WEBDRIVER_PATCH = """
+Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+"""
 
 
-# -----------------------------
-# HELPERS
-# -----------------------------
-def extract_year_from_url(url: str):
-    match = re.search(r"/(19\d{2}|20\d{2})-", url)
-    return int(match.group(1)) if match else None
+def _parse_money(text: str | None) -> int | None:
+    if not text:
+        return None
+    cleaned = re.sub(r"[$,\s]", "", text.strip())
+    if not cleaned.isdigit():
+        return None
+    return int(cleaned)
 
 
-def parse_quick_facts(page):
-    """
-    Extract structured key/value vehicle metadata from:
-    .cnb-details-quick-facts
-    """
-
-    facts = {}
-
-
-    try:
-        page.wait_for_selector(".cnb-details-quick-facts", timeout=10000)
-    except:
-        return facts
-
-    container = page.query_selector(".cnb-details-quick-facts")
-    if not container:
-        return facts
-
-    dts = container.query_selector_all("dt")
-    dds = container.query_selector_all("dd")
-
-    for dt, dd in zip(dts, dds):
-        key = dt.inner_text().strip().lower()
-        value = dd.inner_text().strip()
-        facts[key] = value
-
-    return facts
+def _extract_prices_from_bid_bar(bid_bar) -> tuple[int | None, int | None]:
+    """Parse sold_price / bid_price from .bid-bar (flat or nested ul.bid-stats / span.value)."""
+    sold_price: int | None = None
+    bid_price: int | None = None
+    span = bid_bar.select_one("span.bid-value")
+    raw = span.get_text() if span else ""
+    full = bid_bar.get_text(separator=" ", strip=True)
+    lower = full.lower()
+    # Past-auctions list + search results: "Sold for", "Sold After for", etc.
+    if "sold for" in lower or "sold after" in lower:
+        sold_price = _parse_money(raw)
+    if "bid to" in lower:
+        bid_price = _parse_money(raw)
+    return sold_price, bid_price
 
 
+def _parse_auction_item(li) -> dict[str, Any] | None:
+    hero = li.select_one("a.hero")
+    title_link = li.select_one(".auction-title a")
 
-def extract_sold_price(page):
-    """
+    href = (hero.get("href") or "").strip() if hero else ""
+    if not href and title_link:
+        href = (title_link.get("href") or "").strip()
 
-    Reliable sold price extraction from page text
-    """
+    title = (hero.get("title") or "").strip() if hero else ""
+    if not title and title_link:
+        title = (title_link.get("title") or "").strip() or title_link.get_text(strip=True)
 
-    text = page.inner_text("body")
+    if not href:
+        return None
 
-    patterns = [
-        r"Sold for \$([\d,]+)",
-        r"Sale Price:\s*\$([\d,]+)",
-        r"Winning Bid:\s*\$([\d,]+)"
+    if href:
+        url = BASE_URL + href if href.startswith("/") else href
+    else:
+        url = ""
 
-    ]
+    sub_el = li.select_one("p.auction-subtitle")
+    subtitle = sub_el.get_text(strip=True) if sub_el else ""
 
+    loc_el = li.select_one("p.auction-loc")
+    status_text = loc_el.get_text(strip=True) if loc_el else ""
 
-    for pattern in patterns:
-        match = re.search(pattern, text)
-        if match:
-            return int(match.group(1).replace(",", ""))
+    sold_price: int | None = None
+    bid_price: int | None = None
+    bid_bar = li.select_one(".bid-bar")
+    if bid_bar:
+        sold_price, bid_price = _extract_prices_from_bid_bar(bid_bar)
 
-    return None
+    final_price = sold_price if sold_price is not None else bid_price
 
+    year_m = YEAR_RE.search(title)
+    year = int(year_m.group(0)) if year_m else None
 
-# -----------------------------
-
-# GET LISTING LINKS (HOME PAGE)
-# -----------------------------
-def get_listing_links(page, limit=20):
-    links = set()
-
-    page.goto(BASE_URL, timeout=60000)
-    page.wait_for_timeout(5000)
-
-    # force lazy load
-    page.mouse.wheel(0, 4000)
-    page.wait_for_timeout(2000)
-
-    anchors = page.query_selector_all("a")
-
-    for a in anchors:
-        href = a.get_attribute("href")
-
-        if href and "/auctions/" in href:
-            full_url = BASE_URL + href if href.startswith("/") else href
-            links.add(full_url)
-
-        if len(links) >= limit:
-            break
-
-
-    return list(links)
-
-
-# -----------------------------
-# SCRAPE SINGLE LISTING
-# -----------------------------
-
-def scrape_listing(page, url: str):
-    page.goto(url, timeout=60000)
-    page.wait_for_timeout(2000)
-
-    facts = parse_quick_facts(page)
-    sold_price = extract_sold_price(page)
-
-
-    data = {
-
+    return {
         "url": url,
-        "title": page.title(),
-        "year": extract_year_from_url(url),
-
-        # structured fields
-        "make": facts.get("make"),
-        "model": facts.get("model"),
-        "mileage": facts.get("mileage"),
-        "engine": facts.get("engine"),
-        "drivetrain": facts.get("drivetrain"),
-        "transmission": facts.get("transmission"),
-        "location": facts.get("location"),
-        "seller_type": facts.get("seller type"),
-
+        "title": title,
+        "subtitle": subtitle,
+        "year": year,
+        "final_price": final_price,
         "sold_price": sold_price,
-        "source": "carsandbids"
+        "bid_price": bid_price,
+        "status_text": status_text,
+        "source": "carsandbids",
     }
 
-    return data
+
+def _parse_items_from_html(html: str) -> list[dict[str, Any]]:
+    soup = BeautifulSoup(html, "lxml")
+    items: list[dict[str, Any]] = []
+    for li in soup.select(ITEM_SELECTOR):
+        try:
+            row = _parse_auction_item(li)
+            if row and row.get("url"):
+                items.append(row)
+        except Exception as e:
+            hero = li.select_one("a.hero")
+            tl = li.select_one(".auction-title a")
+            href = (hero.get("href") if hero else None) or (
+                tl.get("href") if tl else None
+            )
+            tit = (
+                (hero.get("title") or "").strip()
+                if hero
+                else (tl.get("title") or "").strip() if tl else ""
+            )
+            logger.error(
+                "Failed to parse auction item: %s (url=%s, title=%s)",
+                e,
+                href,
+                tit or None,
+            )
+    return items
 
 
-# -----------------------------
-
-# MAIN ENTRY
-# -----------------------------
-def scrape_cars_bids(limit=10):
-    print(f"Scraping Cars & Bids (limit={limit})...")
-
-    results = []
+def _scroll_passes(page: Page, passes: int = 3, pause_ms: int = 1500) -> None:
+    for _ in range(passes):
+        page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+        page.wait_for_timeout(pause_ms)
 
 
+def _nudge_lazy_auction_rows(page: Page) -> None:
+    """Scroll each list row into view so LazyLoad can populate bid bars and heroes."""
+    page.evaluate(
+        """() => {
+            document.querySelectorAll('li.auction-item').forEach((el) => {
+                el.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+            });
+        }"""
+    )
+    page.wait_for_timeout(1200)
+
+
+def _load_auction_list_page(
+    page: Page,
+    page_url: str,
+    *,
+    list_selector_timeout_ms: int = 120_000,
+) -> None:
+    page.goto(page_url, timeout=120_000, wait_until="domcontentloaded")
+    page.wait_for_timeout(5000)
+    page.wait_for_selector(LIST_SELECTOR, timeout=list_selector_timeout_ms)
+
+
+def _scrape_list_url(
+    page_url: str,
+    *,
+    max_scroll_cycles: int = 8,
+    scroll_passes_per_cycle: int = 3,
+    scroll_pause_ms: int = 1500,
+    headless: bool = True,
+    list_selector_timeout_ms: int = 120_000,
+) -> list[dict[str, Any]]:
+    """Load a Cars & Bids page with ``ul.auctions-list.past-auctions`` and parse all rows."""
+    results: list[dict[str, Any]] = []
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        page = browser.new_page()
+        browser = p.chromium.launch(
+            headless=headless,
+            args=["--disable-blink-features=AutomationControlled"],
+        )
+        context = browser.new_context(
+            user_agent=_DEFAULT_USER_AGENT,
+            viewport={"width": 1280, "height": 720},
+            locale="en-US",
+        )
+        page = context.new_page()
+        page.add_init_script(_NAVIGATOR_WEBDRIVER_PATCH)
+        try:
+            _load_auction_list_page(
+                page, page_url, list_selector_timeout_ms=list_selector_timeout_ms
+            )
+            _nudge_lazy_auction_rows(page)
+            results = _parse_items_from_html(page.content())
+            prev_count = len(results)
 
-        links = get_listing_links(page, limit=limit)
-
-        print(f"Found {len(links)} listings")
-
-
-        for i, url in enumerate(links):
-
-            print(f"[{i+1}/{len(links)}] {url}")
-
-
-            try:
-                data = scrape_listing(page, url)
-
-
-                # keep only sold listings
-                if data["sold_price"]:
-                    results.append(data)
-
-            except Exception as e:
-                print(f"Failed: {url} -> {e}")
-
-
-            time.sleep(1.2)  # rate limiting
-
-        browser.close()
+            for _ in range(max_scroll_cycles):
+                _scroll_passes(
+                    page, passes=scroll_passes_per_cycle, pause_ms=scroll_pause_ms
+                )
+                page.wait_for_timeout(500)
+                _nudge_lazy_auction_rows(page)
+                batch = _parse_items_from_html(page.content())
+                if len(batch) == prev_count:
+                    break
+                prev_count = len(batch)
+                results = batch
+        finally:
+            context.close()
+            browser.close()
 
     return results
+
+
+def scrape_past_auctions(
+    max_scroll_cycles: int = 8,
+    scroll_passes_per_cycle: int = 3,
+    scroll_pause_ms: int = 1500,
+    headless: bool = True,
+    list_selector_timeout_ms: int = 120_000,
+) -> list[dict[str, Any]]:
+    """
+    Scrape completed auctions from /past-auctions/ using one browser session.
+    Scrolls until no new items appear or max_scroll_cycles is reached.
+
+    If the site presents a bot challenge (e.g. Cloudflare), try ``headless=False``
+    or run from an environment that can pass the check; the DOM selectors in this
+    module assume the real past-auctions list has loaded.
+    """
+    return _scrape_list_url(
+        f"{BASE_URL}{PAST_AUCTIONS_PATH}",
+        max_scroll_cycles=max_scroll_cycles,
+        scroll_passes_per_cycle=scroll_passes_per_cycle,
+        scroll_pause_ms=scroll_pause_ms,
+        headless=headless,
+        list_selector_timeout_ms=list_selector_timeout_ms,
+    )
+
+
+def scrape_search(
+    query: str,
+    *,
+    max_scroll_cycles: int = 8,
+    scroll_passes_per_cycle: int = 3,
+    scroll_pause_ms: int = 1500,
+    headless: bool = True,
+    list_selector_timeout_ms: int = 120_000,
+) -> list[dict[str, Any]]:
+    """
+    Scrape auction rows from the site search page, e.g.
+    ``/search?q=2004+BMW+M3`` (same list markup as past auctions, often with
+    ``show-all`` on the ``ul``).
+    """
+    q = quote_plus(query.strip())
+    return _scrape_list_url(
+        f"{BASE_URL}/search?q={q}",
+        max_scroll_cycles=max_scroll_cycles,
+        scroll_passes_per_cycle=scroll_passes_per_cycle,
+        scroll_pause_ms=scroll_pause_ms,
+        headless=headless,
+        list_selector_timeout_ms=list_selector_timeout_ms,
+    )
+
+
+def scrape_cars_bids(
+    limit: int | None = None,
+    max_scroll_cycles: int = 8,
+    headless: bool = True,
+) -> list[dict[str, Any]]:
+    """
+    Backwards-compatible entry: scrape past auctions (list page only).
+
+    ``limit`` slices the result list if set; scrolling still uses max_scroll_cycles.
+    """
+    rows = scrape_past_auctions(max_scroll_cycles=max_scroll_cycles, headless=headless)
+    if limit is not None:
+        return rows[:limit]
+    return rows
