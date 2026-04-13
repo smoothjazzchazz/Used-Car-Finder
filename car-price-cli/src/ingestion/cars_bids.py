@@ -31,21 +31,26 @@ def get_listing_links(limit=20):
         browser = p.chromium.launch(headless=True)
         page = browser.new_page()
 
-        page.goto(f"{BASE_URL}/auctions/", timeout=60000)
+        page.goto(f"{BASE_URL}", timeout=60000)
 
 
-        # 🔥 WAIT FOR LISTINGS TO LOAD
-        page.wait_for_selector("a.auction-title", timeout=10000)
+        # Give time for JS to render
+        page.wait_for_timeout(5000)
 
-        # Get all listing elements
-        elements = page.query_selector_all("a.auction-title")
 
-        for el in elements:
-            href = el.get_attribute("href")
+        # Scroll to force lazy loading
+        page.mouse.wheel(0, 3000)
+        page.wait_for_timeout(2000)
 
-            if href:
+        # Grab ALL links and filter manually
+        anchors = page.query_selector_all("a")
 
+        for a in anchors:
+            href = a.get_attribute("href")
+
+            if href and "/auctions/" in href:
                 full_url = BASE_URL + href if href.startswith("/") else href
+
                 if full_url not in links:
                     links.append(full_url)
 
@@ -53,7 +58,7 @@ def get_listing_links(limit=20):
                 break
 
         browser.close()
-    print("Links found:", links)
+
     return links
 
 
